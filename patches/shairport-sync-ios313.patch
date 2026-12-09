@@ -1,0 +1,337 @@
+diff --git a/audio_coreaudio.c b/audio_coreaudio.c
+index 78d1c38..0755664 100644
+--- a/audio_coreaudio.c
++++ b/audio_coreaudio.c
+@@ -33,22 +33,67 @@
+ 
+ #include "audio.h"
+ #include "common.h"
++#include <TargetConditionals.h>
+ #include <AudioToolbox/AudioToolbox.h>
++#if TARGET_OS_IPHONE
++#include <AudioUnit/AudioUnit.h>
++#include <dlfcn.h>
++#include <mach/mach_time.h>
++#include <objc/message.h>
++#include <objc/runtime.h>
++#else
+ #include <CoreAudio/CoreAudio.h>
+ #include <CoreAudio/HostTime.h>
++#endif
+ #include <errno.h>
++#include <math.h>
+ #include <pthread.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+ static AudioUnit output_unit = NULL;
+ 
++#if !TARGET_OS_IPHONE
+ static AudioDeviceID current_output_device = kAudioObjectUnknown;
++#endif
+ static double current_output_device_latency_in_frames = 0.0;
+ 
+ static int unit_initialized = 0;
+ static int unit_running = 0;
+ 
++static volatile int32_t current_vol_q12 = 4096; // 1.0x unity in Q12
++static volatile int current_muted = 0;
++
++#if TARGET_OS_IPHONE
++static void ios_set_system_volume(float level) {
++  static int inited = 0;
++  static id ctrl = nil;
++  static SEL sel_set = NULL;
++  if (!inited) {
++    inited = 1;
++    dlopen("/System/Library/PrivateFrameworks/Celestial.framework/Celestial", RTLD_LAZY);
++    id cls = objc_getClass("AVSystemController");
++    if (cls) {
++      ctrl = ((id(*)(id, SEL))objc_msgSend)(cls, sel_registerName("sharedAVSystemController"));
++      sel_set = sel_registerName("setVolumeTo:forCategory:");
++    }
++  }
++  if (ctrl && sel_set) {
++    id poolCls = objc_getClass("NSAutoreleasePool");
++    id pool = poolCls ? ((id(*)(id, SEL))objc_msgSend)(
++                            ((id(*)(id, SEL))objc_msgSend)(poolCls, sel_registerName("alloc")),
++                            sel_registerName("init"))
++                      : nil;
++    if (level < 0.0f) level = 0.0f;
++    if (level > 1.0f) level = 1.0f;
++    ((BOOL(*)(id, SEL, float, CFStringRef))objc_msgSend)(ctrl, sel_set, level, CFSTR("Audio/Video"));
++    if (pool) {
++      ((void(*)(id, SEL))objc_msgSend)(pool, sel_registerName("drain"));
++    }
++  }
++}
++#endif
++
+ static int32_t current_encoded_output_format = 0;
+ static unsigned int bytes_per_frame = 0;
+ static unsigned int frame_rate = 0;
+@@ -102,10 +147,50 @@ static OSStatus render_callback(__attribute__((unused)) void *ref,
+   pthread_mutex_unlock(&buffer_mutex);
+   if (bytes_copied < bytes_wanted)
+     memset(out + bytes_copied, 0, bytes_wanted - bytes_copied);
++#if TARGET_OS_IPHONE
++  if (bytes_copied > 0) {
++    int muted = current_muted;
++    int32_t vol_q12 = current_vol_q12;
++    if (muted || vol_q12 == 0) {
++      memset(out, 0, bytes_copied);
++    } else if (vol_q12 != 4096) {
++      int16_t *samples = (int16_t *)out;
++      size_t count = bytes_copied / 2;
++      for (size_t i = 0; i < count; i++) {
++        int32_t s = ((int32_t)samples[i] * vol_q12) >> 12;
++        if (s > 32767)
++          s = 32767;
++        else if (s < -32768)
++          s = -32768;
++        samples[i] = (int16_t)s;
++      }
++    }
++  }
++#endif
+   return noErr;
+ }
+ 
+ 
++#if TARGET_OS_IPHONE
++static mach_timebase_info_data_t timebase_info = {0, 0};
++
++static uint64_t host_time_to_nanos(uint64_t host_time) {
++  if (timebase_info.denom == 0)
++    mach_timebase_info(&timebase_info);
++  return host_time * timebase_info.numer / timebase_info.denom;
++}
++
++static void ios_audio_interruption_listener(__attribute__((unused)) void *inClientData,
++                                            UInt32 inInterruptionState) {
++  if (inInterruptionState == kAudioSessionEndInterruption) {
++    AudioSessionSetActive(true);
++    if (output_unit != NULL && unit_initialized && !unit_running) {
++      if (AudioOutputUnitStart(output_unit) == noErr)
++        unit_running = 1;
++    }
++  }
++}
++#else
+ static AudioDeviceID get_current_output_device(void) {
+   AudioDeviceID device = kAudioObjectUnknown;
+   UInt32 size = sizeof(device);
+@@ -189,6 +274,7 @@ static double get_device_latency(AudioDeviceID device) {
+   }
+   return latency;
+ }
++#endif
+ 
+ static int init(__attribute__((unused)) int argc, __attribute__((unused)) char **argv) {
+   config.audio_backend_buffer_desired_length = 0.35;
+@@ -197,12 +283,27 @@ static int init(__attribute__((unused)) int argc, __attribute__((unused)) char *
+ 
+   // get settings from settings file, passing in defaults for format_set, rate_set and channel_set
+   // Note, these options may be in the "general" stanza or the named stanza
++#if TARGET_OS_IPHONE
++  parse_audio_options("coreaudio", (1 << SPS_FORMAT_S16_LE),
++                      (1 << SPS_RATE_44100), (1 << 2));
++  mach_timebase_info(&timebase_info);
++  AudioSessionInitialize(NULL, NULL, ios_audio_interruption_listener, NULL);
++  UInt32 category = kAudioSessionCategory_MediaPlayback;
++  AudioSessionSetProperty(kAudioSessionProperty_AudioCategory, sizeof(category), &category);
++  Float32 preferred_buf = 0.0232f; // ~1024 frames at 44.1kHz to reduce ARMv6 context switches
++  AudioSessionSetProperty(kAudioSessionProperty_PreferredHardwareIOBufferDuration,
++                          sizeof(preferred_buf), &preferred_buf);
++  AudioSessionSetActive(true);
++  AudioComponentDescription description = {.componentType = kAudioUnitType_Output,
++                                           .componentSubType = kAudioUnitSubType_RemoteIO,
++                                           .componentManufacturer = kAudioUnitManufacturer_Apple};
++#else
+   parse_audio_options("coreaudio", (1 << SPS_FORMAT_S32_LE) | (1 << SPS_FORMAT_S16_LE),
+                       (1 << SPS_RATE_44100) | (1 << SPS_RATE_48000), (1 << 2));
+-
+   AudioComponentDescription description = {.componentType = kAudioUnitType_Output,
+                                            .componentSubType = kAudioUnitSubType_DefaultOutput,
+                                            .componentManufacturer = kAudioUnitManufacturer_Apple};
++#endif
+   AudioComponent component = AudioComponentFindNext(NULL, &description);
+   if (component == NULL)
+     die("coreaudio: can't find the default output audio unit.");
+@@ -300,6 +401,17 @@ static int configure(int32_t requested_encoded_format, char **resulting_channel_
+     die("coreaudio: can't allocate %zu bytes for the audio buffer.", audio_size);
+   reset_ring_buffer();
+   pthread_mutex_unlock(&buffer_mutex);
++#if TARGET_OS_IPHONE
++  Float32 hw_latency = 0.0f;
++  UInt32 prop_size = sizeof(hw_latency);
++  if (AudioSessionGetProperty(kAudioSessionProperty_CurrentHardwareOutputLatency, &prop_size,
++                              &hw_latency) == noErr &&
++      hw_latency > 0.0f) {
++    current_output_device_latency_in_frames = (double)hw_latency * frame_rate;
++  } else {
++    current_output_device_latency_in_frames = 0.0;
++  }
++#endif
+   current_encoded_output_format = requested_encoded_format;
+   return 0;
+ }
+@@ -331,6 +443,7 @@ static int play(void *buf, int samples, __attribute__((unused)) int sample_type,
+       audio_eoq = audio_lmb;
+     audio_occupancy += bytes_to_transfer;
+     pthread_mutex_unlock(&buffer_mutex);
++    buf = (uint8_t *)buf + bytes_to_transfer;
+     total_bytes_to_transfer -= bytes_to_transfer;
+     if (total_bytes_to_transfer > 0) {
+       usleep(5000);
+@@ -338,6 +451,9 @@ static int play(void *buf, int samples, __attribute__((unused)) int sample_type,
+   }
+ 
+   if ((!unit_running) && (unit_initialized)) {
++#if TARGET_OS_IPHONE
++    AudioSessionSetActive(true);
++#endif
+     OSStatus status = AudioOutputUnitStart(output_unit);
+     if (status == noErr)
+       unit_running = 1;
+@@ -354,14 +470,22 @@ static int delay(long *the_delay) {
+   long frames = audio_occupancy / bytes_per_frame;
+   if ((unit_running) && (last_render_host_time != 0)) {
+     // frames already handed to the device that haven't been presented yet
++#if TARGET_OS_IPHONE
++    int64_t render_end_ns = (int64_t)host_time_to_nanos(last_render_host_time) +
++                            (int64_t)last_render_frames * 1000000000LL / frame_rate;
++    int64_t remaining_ns =
++        render_end_ns - (int64_t)host_time_to_nanos(mach_absolute_time());
++#else
+     int64_t render_end_ns = (int64_t)AudioConvertHostTimeToNanos(last_render_host_time) +
+                             (int64_t)last_render_frames * 1000000000LL / frame_rate;
+     int64_t remaining_ns =
+         render_end_ns - (int64_t)AudioConvertHostTimeToNanos(AudioGetCurrentHostTime());
++#endif
+     if (remaining_ns > 0)
+       frames += (long)(remaining_ns * (int64_t)frame_rate / 1000000000LL);
+   }
+   pthread_mutex_unlock(&buffer_mutex);
++#if !TARGET_OS_IPHONE
+   current_output_device_latency_in_frames = 0.0;
+   AudioDeviceID output_device = get_current_output_device();
+   if (output_device != current_output_device) {
+@@ -384,6 +508,7 @@ static int delay(long *the_delay) {
+       }
+     }
+   }
++#endif
+   *the_delay = frames + current_output_device_latency_in_frames;
+   return 0;
+ }
+@@ -403,6 +528,43 @@ static void stop(void) {
+   flush();
+ }
+ 
++#if TARGET_OS_IPHONE
++static volume_range_t ios_vol_range = {.minimum_volume_dB = -3000, .maximum_volume_dB = 0};
++static output_parameters_t ios_output_params = {.volume_range = &ios_vol_range};
++
++static output_parameters_t *ios_parameters(void) {
++  return &ios_output_params;
++}
++
++static void ios_volume(double vol) {
++  // vol is in hundredths of a dB from -3000 (0%) to 0 (100%)
++  double pct = (vol + 3000.0) / 3000.0;
++  if (pct < 0.0)
++    pct = 0.0;
++  if (pct > 1.0)
++    pct = 1.0;
++
++  double gain = 1.0;
++  // iOS AirPlay sends dB (-30..0), so 80% on iPhone slider is ~ -3.0 dB (pct = 0.90).
++  if (pct <= 0.90) {
++    double norm = pct / 0.90;
++    double hw = (norm <= 0.0) ? 0.0 : pow(norm, 1.6);
++    ios_set_system_volume((float)hw);
++    gain = 1.0; // NO software boost for 0-80%
++  } else {
++    double boost_t = (pct - 0.90) / 0.10;
++    ios_set_system_volume(1.0f); // max real speaker volume
++    gain = pow(10.0, (6.0 * boost_t) / 20.0); // up to +6 dB boost for 80-100%
++  }
++  current_vol_q12 = (int32_t)(gain * 4096.0 + 0.5);
++}
++
++static int ios_mute(int do_mute) {
++  current_muted = do_mute ? 1 : 0;
++  return 1;
++}
++#endif
++
+ audio_output audio_coreaudio = {.name = "coreaudio",
+                                 .help = NULL,
+                                 .init = &init,
+@@ -416,6 +578,12 @@ audio_output audio_coreaudio = {.name = "coreaudio",
+                                 .delay = &delay,
+                                 .stats = NULL,
+                                 .play = &play,
++#if TARGET_OS_IPHONE
++                                .volume = &ios_volume,
++                                .parameters = &ios_parameters,
++                                .mute = &ios_mute};
++#else
+                                 .volume = NULL,
+                                 .parameters = NULL,
+                                 .mute = NULL};
++#endif
+diff --git a/common.c b/common.c
+index 15ad994..38129b7 100644
+--- a/common.c
++++ b/common.c
+@@ -66,11 +66,18 @@
+ #endif
+ 
+ #ifdef COMPILE_FOR_OSX
++#include <TargetConditionals.h>
++#if !TARGET_OS_IPHONE
+ #include <CoreServices/CoreServices.h>
++#include <net/if_types.h>
++#else
++#ifndef IFT_ETHER
++#define IFT_ETHER 0x6
++#endif
++#endif
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
+ #include <net/if_dl.h>
+-#include <net/if_types.h>
+ #include <netinet/in.h>
+ #endif
+ 
+diff --git a/configure.ac b/configure.ac
+index 1974503..909465f 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -283,7 +283,7 @@ if test "x$with_coreaudio" = "xyes" ; then
+     AC_MSG_ERROR([the CoreAudio backend is only available when building for macOS (--with-os=darwin)])
+   fi
+   AC_DEFINE([CONFIG_COREAUDIO], 1, [Include the CoreAudio audio backend.])
+-  LIBS="-framework AudioToolbox -framework CoreAudio -framework CoreFoundation ${LIBS}"
++  LIBS="-framework AudioToolbox -framework CoreFoundation ${LIBS}"
+ fi
+ AM_CONDITIONAL([USE_COREAUDIO], [test "x$with_coreaudio" = "xyes"])
+ 
+diff --git a/shairport.c b/shairport.c
+index 147d3d0..00acf3f 100644
+--- a/shairport.c
++++ b/shairport.c
+@@ -2564,7 +2564,11 @@ void _display_config(const char *filename, const int linenumber, __attribute__((
+     // write the configuration into a memory buffer, with no pipe and no fixed-size buffer
+     char *config_text = NULL;
+     size_t config_text_size = 0;
++#if defined(__APPLE__) && defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__) && __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__ < 110000
++    FILE *cw = NULL;
++#else
+     FILE *cw = open_memstream(&config_text, &config_text_size);
++#endif
+     if (cw != NULL) {
+       _inform(filename, linenumber, "");
+       _inform(filename, linenumber, "Configuration File:");
