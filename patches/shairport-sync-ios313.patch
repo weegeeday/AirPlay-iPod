@@ -1,8 +1,8 @@
 diff --git a/audio_coreaudio.c b/audio_coreaudio.c
-index 78d1c38..8906022 100644
+index 78d1c38..2f591e1 100644
 --- a/audio_coreaudio.c
 +++ b/audio_coreaudio.c
-@@ -33,22 +33,72 @@
+@@ -33,22 +33,105 @@
  
  #include "audio.h"
  #include "common.h"
@@ -38,6 +38,39 @@ index 78d1c38..8906022 100644
 +static volatile int current_muted = 0;
 +
 +#if TARGET_OS_IPHONE
++static uint32_t pm_assertion_id = 0;
++static int pm_assertion_active = 0;
++
++static void ios_acquire_power_assertion(void) {
++  if (pm_assertion_active)
++    return;
++  void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
++  if (!h)
++    return;
++  typedef int (*IOPMAssertionCreateWithNameFn)(CFStringRef, uint32_t, CFStringRef, uint32_t *);
++  IOPMAssertionCreateWithNameFn createFn =
++      (IOPMAssertionCreateWithNameFn)dlsym(h, "IOPMAssertionCreateWithName");
++  if (createFn &&
++      createFn(CFSTR("NoIdleSleepAssertion"), 255, CFSTR("iPodAirPlayKeepAlive"),
++               &pm_assertion_id) == 0) {
++    pm_assertion_active = 1;
++  }
++}
++
++static void ios_release_power_assertion(void) {
++  if (!pm_assertion_active)
++    return;
++  void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
++  if (h) {
++    typedef int (*IOPMAssertionReleaseFn)(uint32_t);
++    IOPMAssertionReleaseFn releaseFn = (IOPMAssertionReleaseFn)dlsym(h, "IOPMAssertionRelease");
++    if (releaseFn)
++      releaseFn(pm_assertion_id);
++  }
++  pm_assertion_active = 0;
++  pm_assertion_id = 0;
++}
++
 +static void ios_set_system_volume(float level) {
 +  static int inited = 0;
 +  static id ctrl = nil;
@@ -75,7 +108,7 @@ index 78d1c38..8906022 100644
  static int32_t current_encoded_output_format = 0;
  static unsigned int bytes_per_frame = 0;
  static unsigned int frame_rate = 0;
-@@ -102,10 +152,50 @@ static OSStatus render_callback(__attribute__((unused)) void *ref,
+@@ -102,10 +185,50 @@ static OSStatus render_callback(__attribute__((unused)) void *ref,
    pthread_mutex_unlock(&buffer_mutex);
    if (bytes_copied < bytes_wanted)
      memset(out + bytes_copied, 0, bytes_wanted - bytes_copied);
@@ -126,7 +159,7 @@ index 78d1c38..8906022 100644
  static AudioDeviceID get_current_output_device(void) {
    AudioDeviceID device = kAudioObjectUnknown;
    UInt32 size = sizeof(device);
-@@ -189,6 +279,7 @@ static double get_device_latency(AudioDeviceID device) {
+@@ -189,6 +312,7 @@ static double get_device_latency(AudioDeviceID device) {
    }
    return latency;
  }
@@ -134,11 +167,12 @@ index 78d1c38..8906022 100644
  
  static int init(__attribute__((unused)) int argc, __attribute__((unused)) char **argv) {
    config.audio_backend_buffer_desired_length = 0.35;
-@@ -197,12 +288,27 @@ static int init(__attribute__((unused)) int argc, __attribute__((unused)) char *
+@@ -197,12 +321,28 @@ static int init(__attribute__((unused)) int argc, __attribute__((unused)) char *
  
    // get settings from settings file, passing in defaults for format_set, rate_set and channel_set
    // Note, these options may be in the "general" stanza or the named stanza
 +#if TARGET_OS_IPHONE
++  ios_acquire_power_assertion();
 +  parse_audio_options("coreaudio", (1 << SPS_FORMAT_S16_LE),
 +                      (1 << SPS_RATE_44100), (1 << 2));
 +  mach_timebase_info(&timebase_info);
@@ -163,7 +197,17 @@ index 78d1c38..8906022 100644
    AudioComponent component = AudioComponentFindNext(NULL, &description);
    if (component == NULL)
      die("coreaudio: can't find the default output audio unit.");
-@@ -300,6 +406,17 @@ static int configure(int32_t requested_encoded_format, char **resulting_channel_
+@@ -217,6 +357,9 @@ static int init(__attribute__((unused)) int argc, __attribute__((unused)) char *
+ }
+ 
+ static void deinit(void) {
++#if TARGET_OS_IPHONE
++  ios_release_power_assertion();
++#endif
+   if (output_unit != NULL) {
+     if (unit_running)
+       AudioOutputUnitStop(output_unit);
+@@ -300,6 +443,17 @@ static int configure(int32_t requested_encoded_format, char **resulting_channel_
      die("coreaudio: can't allocate %zu bytes for the audio buffer.", audio_size);
    reset_ring_buffer();
    pthread_mutex_unlock(&buffer_mutex);
@@ -181,7 +225,7 @@ index 78d1c38..8906022 100644
    current_encoded_output_format = requested_encoded_format;
    return 0;
  }
-@@ -309,7 +426,21 @@ static int play(void *buf, int samples, __attribute__((unused)) int sample_type,
+@@ -309,7 +463,21 @@ static int play(void *buf, int samples, __attribute__((unused)) int sample_type,
                  __attribute__((unused)) uint64_t playtime) {
    if ((audio_lmb == NULL) || (bytes_per_frame == 0))
      return -ENODEV;
@@ -203,7 +247,7 @@ index 78d1c38..8906022 100644
    while (total_bytes_to_transfer > 0) {
      pthread_mutex_lock(&buffer_mutex);
      size_t bytes_available = audio_size - audio_occupancy;
-@@ -331,19 +462,16 @@ static int play(void *buf, int samples, __attribute__((unused)) int sample_type,
+@@ -331,19 +499,16 @@ static int play(void *buf, int samples, __attribute__((unused)) int sample_type,
        audio_eoq = audio_lmb;
      audio_occupancy += bytes_to_transfer;
      pthread_mutex_unlock(&buffer_mutex);
@@ -228,7 +272,7 @@ index 78d1c38..8906022 100644
    return 0;
  }
  
-@@ -354,14 +482,22 @@ static int delay(long *the_delay) {
+@@ -354,14 +519,22 @@ static int delay(long *the_delay) {
    long frames = audio_occupancy / bytes_per_frame;
    if ((unit_running) && (last_render_host_time != 0)) {
      // frames already handed to the device that haven't been presented yet
@@ -251,7 +295,7 @@ index 78d1c38..8906022 100644
    current_output_device_latency_in_frames = 0.0;
    AudioDeviceID output_device = get_current_output_device();
    if (output_device != current_output_device) {
-@@ -384,6 +520,7 @@ static int delay(long *the_delay) {
+@@ -384,6 +557,7 @@ static int delay(long *the_delay) {
        }
      }
    }
@@ -259,7 +303,7 @@ index 78d1c38..8906022 100644
    *the_delay = frames + current_output_device_latency_in_frames;
    return 0;
  }
-@@ -403,6 +540,43 @@ static void stop(void) {
+@@ -403,6 +577,43 @@ static void stop(void) {
    flush();
  }
  
@@ -303,7 +347,7 @@ index 78d1c38..8906022 100644
  audio_output audio_coreaudio = {.name = "coreaudio",
                                  .help = NULL,
                                  .init = &init,
-@@ -416,6 +590,12 @@ audio_output audio_coreaudio = {.name = "coreaudio",
+@@ -416,6 +627,12 @@ audio_output audio_coreaudio = {.name = "coreaudio",
                                  .delay = &delay,
                                  .stats = NULL,
                                  .play = &play,
