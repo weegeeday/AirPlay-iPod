@@ -96,7 +96,7 @@ static NSString *localWiFiIP(void) {
 
 - (void)applicationDidFinishLaunching:(UIApplication *)application {
     [application setStatusBarStyle:UIStatusBarStyleBlackOpaque];
-    [application setIdleTimerDisabled:NO];
+    [application setIdleTimerDisabled:YES];
 
     window = [[TouchDetectWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
     window.touchDelegate = self;
@@ -182,6 +182,7 @@ static NSString *localWiFiIP(void) {
     metadataReader = [[MetadataReader alloc] init];
     metadataReader.delegate = self;
     [metadataReader start];
+    [self scheduleDimTimer];
 }
 
 - (void)cancelDimTimer {
@@ -201,7 +202,7 @@ static NSString *localWiFiIP(void) {
                                                 repeats:NO] retain];
 }
 
-- (void)brightenForPlayback {
+- (void)brightenScreen {
     isDimmed = NO;
     undimScreen();
     setBacklight(0.85f);
@@ -214,24 +215,23 @@ static NSString *localWiFiIP(void) {
 
 - (void)dimScreenNow:(NSTimer *)timer {
     (void)timer;
-    if (!isPlaying) return;
     isDimmed = YES;
-    setBacklight(0.15f);
+    setBacklight(isPlaying ? 0.15f : 0.05f);
     [UIView beginAnimations:@"dim" context:NULL];
     [UIView setAnimationDuration:0.6];
-    dimOverlay.alpha = 0.55f;
+    dimOverlay.alpha = isPlaying ? 0.55f : 0.85f;
     [UIView commitAnimations];
 }
 
 - (void)userDidTouchScreen {
-    if (isPlaying) {
-        [self brightenForPlayback];
-    }
+    [self brightenScreen];
 }
 
 - (void)applicationDidBecomeActive:(UIApplication *)application {
     (void)application;
+    [application setIdleTimerDisabled:YES];
     ipLabel.text = [NSString stringWithFormat:@"iPod Dock • %@", localWiFiIP()];
+    [self brightenScreen];
 }
 
 - (void)onPrev:(id)sender {
@@ -255,16 +255,12 @@ static NSString *localWiFiIP(void) {
 
     if (nowPlaying && !isPlaying) {
         isPlaying = YES;
-        [[UIApplication sharedApplication] setIdleTimerDisabled:YES];
-        [self brightenForPlayback];
+        [self brightenScreen];
     } else if (!nowPlaying && isPlaying) {
         isPlaying = NO;
-        isDimmed = NO;
-        [self cancelDimTimer];
-        setBacklight(0.75f);
-        dimOverlay.alpha = 0.0f;
-        [[UIApplication sharedApplication] setIdleTimerDisabled:NO];
+        [self brightenScreen];
     }
+    ipLabel.text = [NSString stringWithFormat:@"iPod Dock • %@", localWiFiIP()];
 
     if (nowPlaying) {
         statusLabel.text = @"● Playing";
