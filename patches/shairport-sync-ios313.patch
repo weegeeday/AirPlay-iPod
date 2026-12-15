@@ -1,5 +1,5 @@
 diff --git a/audio_coreaudio.c b/audio_coreaudio.c
-index 78d1c38..5dda91a 100644
+index 78d1c38..e6322ba 100644
 --- a/audio_coreaudio.c
 +++ b/audio_coreaudio.c
 @@ -33,22 +33,129 @@
@@ -340,37 +340,37 @@ index 78d1c38..5dda91a 100644
 +}
 +
 +static void ios_volume(double vol) {
-+  // vol is in hundredths of a dB from -3000 (0%) to 0 (100%)
-+  double pct = (vol + 3000.0) / 3000.0;
-+  if (pct < 0.0)
-+    pct = 0.0;
-+  if (pct > 1.0)
-+    pct = 1.0;
++  // vol is in hundredths of a dB from -3000 (0%) to 0 (100%).
++  // Convert dB to perceptual slider position s in [0, 1] (~0.50 at 60%, ~0.71 at 80%).
++  double s = (vol <= -2999.0) ? 0.0 : pow(10.0, vol / 2000.0);
++  if (s < 0.0)
++    s = 0.0;
++  if (s > 1.0)
++    s = 1.0;
 +
 +  int has_hw_vol = ios_set_system_volume(0.0f, 0);
 +  double gain = 1.0;
 +
-+  // iOS AirPlay sends dB (-30..0), so 80% on iPhone slider is ~ -3.0 dB (pct = 0.90).
 +  if (has_hw_vol) {
-+    if (pct <= 0.90) {
-+      double norm = pct / 0.90;
-+      double hw = (norm <= 0.0) ? 0.0 : pow(norm, 1.6);
++    if (s <= 0.71) {
++      double norm = s / 0.71;
++      double hw = (norm <= 0.0) ? 0.0 : pow(norm, 1.4);
 +      ios_set_system_volume((float)hw, 1);
 +      gain = 1.0; // NO software boost for 0-80%
 +    } else {
-+      double boost_t = (pct - 0.90) / 0.10;
++      double boost_t = (s - 0.71) / 0.29;
 +      ios_set_system_volume(1.0f, 1); // max real speaker volume
 +      gain = pow(10.0, (6.0 * boost_t) / 20.0); // up to +6 dB boost for 80-100%
 +    }
 +  } else {
 +    // Fixed LineOut route (currentRouteHasVolumeControl == 0): -36 dB to 0 dB for 0-80%.
-+    if (pct <= 0.0) {
++    if (s <= 0.0) {
 +      gain = 0.0;
-+    } else if (pct <= 0.90) {
-+      double norm = pct / 0.90;
++    } else if (s <= 0.71) {
++      double norm = s / 0.71;
 +      gain = pow(10.0, ((norm - 1.0) * 36.0) / 20.0);
 +    } else {
-+      double boost_t = (pct - 0.90) / 0.10;
++      double boost_t = (s - 0.71) / 0.29;
 +      gain = pow(10.0, (6.0 * boost_t) / 20.0); // up to +6 dB boost for 80-100%
 +    }
 +  }
