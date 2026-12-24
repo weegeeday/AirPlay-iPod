@@ -1,5 +1,5 @@
 diff --git a/audio_coreaudio.c b/audio_coreaudio.c
-index 78d1c38..1f20dd9 100644
+index 78d1c38..0fe2ab0 100644
 --- a/audio_coreaudio.c
 +++ b/audio_coreaudio.c
 @@ -33,22 +33,129 @@
@@ -391,7 +391,7 @@ index 78d1c38..1f20dd9 100644
    *the_delay = frames + current_output_device_latency_in_frames;
    return 0;
  }
-@@ -403,6 +651,58 @@ static void stop(void) {
+@@ -403,6 +651,57 @@ static void stop(void) {
    flush();
  }
  
@@ -405,36 +405,35 @@ index 78d1c38..1f20dd9 100644
 +
 +static void ios_volume(double vol) {
 +  // vol is in hundredths of a dB from -3000 (0%) to 0 (100%).
-+  // Convert dB to perceptual slider position s in [0, 1] (~0.50 at 60%, ~0.71 at 80%).
-+  double s = (vol <= -2999.0) ? 0.0 : pow(10.0, vol / 2000.0);
-+  if (s < 0.0)
-+    s = 0.0;
-+  if (s > 1.0)
-+    s = 1.0;
++  double pct = (vol + 3000.0) / 3000.0;
++  if (pct < 0.0)
++    pct = 0.0;
++  if (pct > 1.0)
++    pct = 1.0;
 +
 +  int has_hw_vol = ios_set_system_volume(0.0f, 0);
 +  double gain = 1.0;
 +
 +  if (has_hw_vol) {
-+    if (s <= 0.71) {
-+      double norm = s / 0.71;
-+      double hw = (norm <= 0.0) ? 0.0 : pow(norm, 1.4);
++    if (pct <= 0.80) {
++      double norm = pct / 0.80;
++      double hw = (norm <= 0.0) ? 0.0 : pow(norm, 1.6);
 +      ios_set_system_volume((float)hw, 1);
 +      gain = 1.0; // NO software boost for 0-80%
 +    } else {
-+      double boost_t = (s - 0.71) / 0.29;
++      double boost_t = (pct - 0.80) / 0.20;
 +      ios_set_system_volume(1.0f, 1); // max real speaker volume
 +      gain = pow(10.0, (6.0 * boost_t) / 20.0); // up to +6 dB boost for 80-100%
 +    }
 +  } else {
-+    // Fixed LineOut route (currentRouteHasVolumeControl == 0): -36 dB to 0 dB for 0-80%.
-+    if (s <= 0.0) {
++    // Fixed LineOut route (currentRouteHasVolumeControl == 0): smooth 0-80% to 1.0x, +6 dB above.
++    if (pct <= 0.0) {
 +      gain = 0.0;
-+    } else if (s <= 0.71) {
-+      double norm = s / 0.71;
-+      gain = pow(10.0, ((norm - 1.0) * 36.0) / 20.0);
++    } else if (pct <= 0.80) {
++      double norm = pct / 0.80;
++      gain = pow(norm, 2.2);
 +    } else {
-+      double boost_t = (s - 0.71) / 0.29;
++      double boost_t = (pct - 0.80) / 0.20;
 +      gain = pow(10.0, (6.0 * boost_t) / 20.0); // up to +6 dB boost for 80-100%
 +    }
 +  }
@@ -450,7 +449,7 @@ index 78d1c38..1f20dd9 100644
  audio_output audio_coreaudio = {.name = "coreaudio",
                                  .help = NULL,
                                  .init = &init,
-@@ -416,6 +716,12 @@ audio_output audio_coreaudio = {.name = "coreaudio",
+@@ -416,6 +715,12 @@ audio_output audio_coreaudio = {.name = "coreaudio",
                                  .delay = &delay,
                                  .stats = NULL,
                                  .play = &play,
