@@ -1,5 +1,5 @@
 diff --git a/audio_coreaudio.c b/audio_coreaudio.c
-index 78d1c38..0fe2ab0 100644
+index 78d1c38..c930cd8 100644
 --- a/audio_coreaudio.c
 +++ b/audio_coreaudio.c
 @@ -33,22 +33,129 @@
@@ -266,17 +266,22 @@ index 78d1c38..0fe2ab0 100644
    if (output_unit != NULL) {
      if (unit_running)
        AudioOutputUnitStop(output_unit);
-@@ -275,6 +477,9 @@ static int configure(int32_t requested_encoded_format, char **resulting_channel_
+@@ -275,6 +477,14 @@ static int configure(int32_t requested_encoded_format, char **resulting_channel_
                                                 .mBytesPerFrame = channels * bits / 8,
                                                 .mChannelsPerFrame = channels,
                                                 .mBitsPerChannel = bits};
 +#if TARGET_OS_IPHONE
-+  AudioSessionSetActive(true);
++  if (output_unit == NULL) {
++    if (ios_setup_audio_session_and_unit() != 0)
++      return EIO;
++  } else {
++    AudioSessionSetActive(true);
++  }
 +#endif
    OSStatus status =
        AudioUnitSetProperty(output_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
                             &stream_format, sizeof(stream_format));
-@@ -284,6 +489,18 @@ static int configure(int32_t requested_encoded_format, char **resulting_channel_
+@@ -284,6 +494,18 @@ static int configure(int32_t requested_encoded_format, char **resulting_channel_
      return EINVAL;
    }
    status = AudioUnitInitialize(output_unit);
@@ -295,7 +300,7 @@ index 78d1c38..0fe2ab0 100644
    if (status != noErr) {
      warn("coreaudio: can't initialise the output unit (error %d).", (int)status);
      return EIO;
-@@ -300,6 +517,17 @@ static int configure(int32_t requested_encoded_format, char **resulting_channel_
+@@ -300,6 +522,17 @@ static int configure(int32_t requested_encoded_format, char **resulting_channel_
      die("coreaudio: can't allocate %zu bytes for the audio buffer.", audio_size);
    reset_ring_buffer();
    pthread_mutex_unlock(&buffer_mutex);
@@ -313,7 +318,7 @@ index 78d1c38..0fe2ab0 100644
    current_encoded_output_format = requested_encoded_format;
    return 0;
  }
-@@ -309,7 +537,21 @@ static int play(void *buf, int samples, __attribute__((unused)) int sample_type,
+@@ -309,7 +542,21 @@ static int play(void *buf, int samples, __attribute__((unused)) int sample_type,
                  __attribute__((unused)) uint64_t playtime) {
    if ((audio_lmb == NULL) || (bytes_per_frame == 0))
      return -ENODEV;
@@ -335,7 +340,7 @@ index 78d1c38..0fe2ab0 100644
    while (total_bytes_to_transfer > 0) {
      pthread_mutex_lock(&buffer_mutex);
      size_t bytes_available = audio_size - audio_occupancy;
-@@ -331,19 +573,16 @@ static int play(void *buf, int samples, __attribute__((unused)) int sample_type,
+@@ -331,19 +578,16 @@ static int play(void *buf, int samples, __attribute__((unused)) int sample_type,
        audio_eoq = audio_lmb;
      audio_occupancy += bytes_to_transfer;
      pthread_mutex_unlock(&buffer_mutex);
@@ -360,7 +365,7 @@ index 78d1c38..0fe2ab0 100644
    return 0;
  }
  
-@@ -354,14 +593,22 @@ static int delay(long *the_delay) {
+@@ -354,14 +598,22 @@ static int delay(long *the_delay) {
    long frames = audio_occupancy / bytes_per_frame;
    if ((unit_running) && (last_render_host_time != 0)) {
      // frames already handed to the device that haven't been presented yet
@@ -383,7 +388,7 @@ index 78d1c38..0fe2ab0 100644
    current_output_device_latency_in_frames = 0.0;
    AudioDeviceID output_device = get_current_output_device();
    if (output_device != current_output_device) {
-@@ -384,6 +631,7 @@ static int delay(long *the_delay) {
+@@ -384,6 +636,7 @@ static int delay(long *the_delay) {
        }
      }
    }
@@ -391,10 +396,30 @@ index 78d1c38..0fe2ab0 100644
    *the_delay = frames + current_output_device_latency_in_frames;
    return 0;
  }
-@@ -403,6 +651,57 @@ static void stop(void) {
-   flush();
+@@ -396,12 +649,75 @@ static void flush(void) {
  }
  
+ static void stop(void) {
+-  if (unit_running) {
++  if (unit_running && output_unit != NULL) {
+     AudioOutputUnitStop(output_unit);
+     unit_running = 0;
+   }
+   flush();
++#if TARGET_OS_IPHONE
++  if (output_unit != NULL) {
++    if (unit_initialized) {
++      AudioUnitUninitialize(output_unit);
++      unit_initialized = 0;
++    }
++    AudioComponentInstanceDispose(output_unit);
++    output_unit = NULL;
++  }
++  current_encoded_output_format = 0;
++  AudioSessionSetActive(false);
++#endif
++}
++
 +#if TARGET_OS_IPHONE
 +static volume_range_t ios_vol_range = {.minimum_volume_dB = -3000, .maximum_volume_dB = 0};
 +static output_parameters_t ios_output_params = {.volume_range = &ios_vol_range};
@@ -443,13 +468,12 @@ index 78d1c38..0fe2ab0 100644
 +static int ios_mute(int do_mute) {
 +  current_muted = do_mute ? 1 : 0;
 +  return 1;
-+}
+ }
 +#endif
-+
+ 
  audio_output audio_coreaudio = {.name = "coreaudio",
                                  .help = NULL,
-                                 .init = &init,
-@@ -416,6 +715,12 @@ audio_output audio_coreaudio = {.name = "coreaudio",
+@@ -416,6 +732,12 @@ audio_output audio_coreaudio = {.name = "coreaudio",
                                  .delay = &delay,
                                  .stats = NULL,
                                  .play = &play,
