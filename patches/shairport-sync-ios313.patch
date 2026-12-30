@@ -1,5 +1,5 @@
 diff --git a/audio_coreaudio.c b/audio_coreaudio.c
-index 78d1c38..c930cd8 100644
+index 78d1c38..93797d7 100644
 --- a/audio_coreaudio.c
 +++ b/audio_coreaudio.c
 @@ -33,22 +33,129 @@
@@ -300,7 +300,14 @@ index 78d1c38..c930cd8 100644
    if (status != noErr) {
      warn("coreaudio: can't initialise the output unit (error %d).", (int)status);
      return EIO;
-@@ -300,6 +522,17 @@ static int configure(int32_t requested_encoded_format, char **resulting_channel_
+@@ -294,12 +516,23 @@ static int configure(int32_t requested_encoded_format, char **resulting_channel_
+   free(audio_lmb);
+   bytes_per_frame = stream_format.mBytesPerFrame;
+   frame_rate = rate;
+-  audio_size = (size_t)rate * bytes_per_frame; // one second
++  audio_size = (size_t)rate * bytes_per_frame * 2; // two seconds
+   audio_lmb = malloc(audio_size);
+   if (audio_lmb == NULL)
      die("coreaudio: can't allocate %zu bytes for the audio buffer.", audio_size);
    reset_ring_buffer();
    pthread_mutex_unlock(&buffer_mutex);
