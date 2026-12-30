@@ -1,5 +1,5 @@
 diff --git a/audio_coreaudio.c b/audio_coreaudio.c
-index 78d1c38..93797d7 100644
+index 78d1c38..60ba9bf 100644
 --- a/audio_coreaudio.c
 +++ b/audio_coreaudio.c
 @@ -33,22 +33,129 @@
@@ -463,7 +463,7 @@ index 78d1c38..93797d7 100644
 +      gain = 0.0;
 +    } else if (pct <= 0.80) {
 +      double norm = pct / 0.80;
-+      gain = pow(norm, 2.2);
++      gain = pow(norm, 1.4);
 +    } else {
 +      double boost_t = (pct - 0.80) / 0.20;
 +      gain = pow(10.0, (6.0 * boost_t) / 20.0); // up to +6 dB boost for 80-100%
